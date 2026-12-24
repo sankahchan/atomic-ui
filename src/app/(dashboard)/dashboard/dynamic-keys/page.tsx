@@ -329,6 +329,16 @@ function CreateDAKDialog({
   const [copyShareLinkAfterCreate, setCopyShareLinkAfterCreate] = useState(false);
   const [sendSharePageViaTelegramAfterCreate, setSendSharePageViaTelegramAfterCreate] = useState(false);
   const previewWindowRef = useRef<Window | null>(null);
+  const recommendedServersQuery = trpc.dynamicKeys.recommendServer.useQuery({
+    serverTagIds: formData.serverTagIds,
+    preferredServerIds: formData.preferredServerIds,
+    preferredCountryCodes: formData.preferredCountryCodes,
+    preferredRegionMode: formData.preferredRegionMode,
+    count: 3,
+  }, {
+    enabled: open,
+    refetchOnWindowFocus: false,
+  });
 
   useEffect(() => {
     if (slugTouched) {
@@ -848,6 +858,29 @@ function CreateDAKDialog({
                 }))
               }
             />
+          </div>
+
+          <div className="space-y-2 rounded-2xl border border-border/60 bg-muted/20 p-4">
+            <p className="text-sm font-medium">{t('dynamic_keys.dialog.recommended_servers')}</p>
+            <p className="text-xs text-muted-foreground">
+              {t('dynamic_keys.dialog.recommended_servers_desc')}
+            </p>
+            {recommendedServersQuery.isLoading ? (
+              <p className="text-xs text-muted-foreground">{t('dynamic_keys.dialog.recommended_servers_loading')}</p>
+            ) : recommendedServersQuery.data?.servers.length ? (
+              <div className="flex flex-wrap gap-2">
+                {recommendedServersQuery.data.servers.map((server) => (
+                  <Badge key={server.serverId} variant="secondary">
+                    {server.serverName}
+                    {server.bandwidthUsageRatio != null && Number.isFinite(server.bandwidthUsageRatio)
+                      ? ` · ${Math.round(server.bandwidthUsageRatio * 1000) / 10}%`
+                      : ''}
+                  </Badge>
+                ))}
+              </div>
+            ) : (
+              <p className="text-xs text-muted-foreground">{t('dynamic_keys.dialog.recommended_servers_empty')}</p>
+            )}
           </div>
 
           <div className="space-y-3 rounded-2xl border border-border/60 bg-muted/20 p-4">

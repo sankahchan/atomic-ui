@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Smart server load balancing can assign new keys by lowest bandwidth usage ratio, with a Settings preference that keeps the existing weighted load score as the default.
+- Dynamic keys can recommend servers, auto-attach an unattached key from the recommended server, or create and attach a new backend key on that server.
+- Servers can store an optional bandwidth cap used by the lowest-ratio assignment algorithm.
+
 ## v1.2.23 - 2026-11-25
 
 ### Added

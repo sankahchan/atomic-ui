@@ -2,9 +2,12 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   DEFAULT_SERVER_BALANCER_POLICY,
+  calculateBandwidthUsageRatio,
   isSafeAutoApplyRecommendation,
   planRebalanceRecommendations,
+  rankServersByLowestBandwidthRatio,
   rankServersForAssignment,
+  selectServersForDynamicKeyAssignment,
 } from './load-balancer';
 
 test('rankServersForAssignment prioritizes healthy servers with free capacity', () => {
@@ -168,4 +171,170 @@ test('isSafeAutoApplyRecommendation enforces same-country and move-size rules', 
     ),
     false,
   );
+});
+
+test('calculateBandwidthUsageRatio handles unlimited, zero, and capped servers', () => {
+  assert.equal(calculateBandwidthUsageRatio(50, 100, 200), 0.5);
+  assert.equal(calculateBandwidthUsageRatio(50, null, 200), 0.25);
+  assert.equal(calculateBandwidthUsageRatio(10, 0, 200), Number.POSITIVE_INFINITY);
+  assert.equal(calculateBandwidthUsageRatio(10, -5, 200), Number.POSITIVE_INFINITY);
+});
+
+test('rankServersByLowestBandwidthRatio prefers the lowest usage ratio and skips blocked servers', () => {
+  const ranked = rankServersByLowestBandwidthRatio([
+    {
+      serverId: 'high-ratio',
+      serverName: 'High Ratio',
+      activeKeyCount: 4,
+      totalBandwidthBytes: 80,
+      bandwidthLimitBytes: 100,
+      isActive: true,
+      lifecycleMode: 'ACTIVE',
+    },
+    {
+      serverId: 'low-ratio',
+      serverName: 'Low Ratio',
+      activeKeyCount: 8,
+      totalBandwidthBytes: 20,
+      bandwidthLimitBytes: 100,
+      isActive: true,
+      lifecycleMode: 'ACTIVE',
+    },
+    {
+      serverId: 'unlimited',
+      serverName: 'Unlimited',
+      activeKeyCount: 2,
+      totalBandwidthBytes: 10,
+      bandwidthLimitBytes: null,
+      isActive: true,
+      lifecycleMode: 'ACTIVE',
+    },
+    {
+      serverId: 'zero-limit',
+      serverName: 'Zero Limit',
+      activeKeyCount: 1,
+      totalBandwidthBytes: 0,
+      bandwidthLimitBytes: 0,
+      isActive: true,
+      lifecycleMode: 'ACTIVE',
+    },
+    {
+      serverId: 'offline',
+      serverName: 'Offline',
+      activeKeyCount: 1,
+      totalBandwidthBytes: 1,
+      bandwidthLimitBytes: 100,
+      isActive: false,
+      lifecycleMode: 'ACTIVE',
+    },
+    {
+      serverId: 'draining',
+      serverName: 'Draining',
+      activeKeyCount: 1,
+      totalBandwidthBytes: 1,
+      bandwidthLimitBytes: 100,
+      isActive: true,
+      lifecycleMode: 'DRAINING',
+    },
+    {
+      serverId: 'maintenance',
+      serverName: 'Maintenance',
+      activeKeyCount: 1,
+      totalBandwidthBytes: 1,
+      bandwidthLimitBytes: 100,
+      isActive: true,
+      lifecycleMode: 'MAINTENANCE',
+    },
+  ]);
+
+  assert.equal(ranked[0].serverId, 'unlimited');
+  assert.equal(ranked[1].serverId, 'low-ratio');
+  assert.equal(ranked[2].serverId, 'high-ratio');
+  assert.equal(ranked.find((server) => server.serverId === 'zero-limit')?.isAssignable, false);
+  assert.equal(ranked.find((server) => server.serverId === 'offline')?.isAssignable, false);
+  assert.equal(ranked.find((server) => server.serverId === 'draining')?.isAssignable, false);
+  assert.equal(ranked.find((server) => server.serverId === 'maintenance')?.isAssignable, false);
+});
+
+test('rankServersByLowestBandwidthRatio ranks unlimited servers by relative usage', () => {
+  const ranked = rankServersByLowestBandwidthRatio([
+    {
+      serverId: 'busy-unlimited',
+      serverName: 'Busy Unlimited',
+      activeKeyCount: 3,
+      totalBandwidthBytes: 400,
+      bandwidthLimitBytes: null,
+      isActive: true,
+      lifecycleMode: 'ACTIVE',
+    },
+    {
+      serverId: 'quiet-unlimited',
+      serverName: 'Quiet Unlimited',
+      activeKeyCount: 3,
+      totalBandwidthBytes: 50,
+      bandwidthLimitBytes: null,
+      isActive: true,
+      lifecycleMode: 'ACTIVE',
+    },
+  ]);
+
+  assert.equal(ranked[0].serverId, 'quiet-unlimited');
+  assert.equal(ranked[1].serverId, 'busy-unlimited');
+});
+
+test('selectServersForDynamicKeyAssignment uses the configured algorithm and preferred servers', () => {
+  const servers = [
+    {
+      serverId: 'weighted-winner',
+      serverName: 'Weighted Winner',
+      activeKeyCount: 1,
+      totalBandwidthBytes: 90,
+      bandwidthLimitBytes: 100,
+      isActive: true,
+      lifecycleMode: 'ACTIVE',
+      maxKeys: 20,
+    },
+    {
+      serverId: 'ratio-winner',
+      serverName: 'Ratio Winner',
+      activeKeyCount: 12,
+      totalBandwidthBytes: 10,
+      bandwidthLimitBytes: 100,
+      isActive: true,
+      lifecycleMode: 'ACTIVE',
+      maxKeys: 20,
+    },
+    {
+      serverId: 'preferred-busy',
+      serverName: 'Preferred Busy',
+      activeKeyCount: 10,
+      totalBandwidthBytes: 70,
+      bandwidthLimitBytes: 100,
+      isActive: true,
+      lifecycleMode: 'ACTIVE',
+      maxKeys: 20,
+    },
+  ];
+
+  const weighted = selectServersForDynamicKeyAssignment(servers, {
+    assignmentAlgorithm: 'WEIGHTED',
+    count: 1,
+  });
+  const bandwidth = selectServersForDynamicKeyAssignment(servers, {
+    assignmentAlgorithm: 'LOWEST_BANDWIDTH_RATIO',
+    count: 1,
+  });
+  const preferred = selectServersForDynamicKeyAssignment(servers, {
+    assignmentAlgorithm: 'LOWEST_BANDWIDTH_RATIO',
+    preferredServerIds: ['preferred-busy', 'ratio-winner'],
+    count: 1,
+  });
+
+  assert.equal(weighted[0].serverId, 'weighted-winner');
+  assert.equal(bandwidth[0].serverId, 'ratio-winner');
+  assert.equal(preferred[0].serverId, 'ratio-winner');
+});
+
+test('weighted ranking stays the default assignment algorithm', () => {
+  assert.equal(DEFAULT_SERVER_BALANCER_POLICY.assignmentAlgorithm, 'WEIGHTED');
 });

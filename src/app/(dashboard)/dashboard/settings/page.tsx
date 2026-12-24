@@ -99,6 +99,7 @@ type ServerBalancerPolicyFormState = {
   maxRecommendationsPerRun: string;
   maxAutoMoveKeysPerRun: string;
   minAutoApplyLoadDelta: string;
+  assignmentAlgorithm: 'WEIGHTED' | 'LOWEST_BANDWIDTH_RATIO';
 };
 
 const AUDIT_ALERT_RULE_MAX_THROTTLE_MINUTES = 24 * 60;
@@ -187,6 +188,9 @@ function buildServerBalancerPolicyForm(value?: unknown): ServerBalancerPolicyFor
     maxRecommendationsPerRun: String(policy.maxRecommendationsPerRun ?? 3),
     maxAutoMoveKeysPerRun: String(policy.maxAutoMoveKeysPerRun ?? 2),
     minAutoApplyLoadDelta: String(policy.minAutoApplyLoadDelta ?? 18),
+    assignmentAlgorithm: policy.assignmentAlgorithm === 'LOWEST_BANDWIDTH_RATIO'
+      ? 'LOWEST_BANDWIDTH_RATIO'
+      : 'WEIGHTED',
   };
 }
 
@@ -780,6 +784,7 @@ export default function SettingsPage() {
       maxRecommendationsPerRun,
       maxAutoMoveKeysPerRun,
       minAutoApplyLoadDelta,
+      assignmentAlgorithm: balancerPolicyForm.assignmentAlgorithm,
     });
   };
 
@@ -1111,7 +1116,13 @@ export default function SettingsPage() {
                   {isBalancerTargetLoading
                     ? t('settings.balancer.loading')
                     : balancerTargetPreview
-                      ? `${balancerTargetPreview.countryCode ?? 'Global'} • score ${balancerTargetPreview.loadScore}`
+                      ? balancerPolicyForm.assignmentAlgorithm === 'LOWEST_BANDWIDTH_RATIO'
+                        ? `${balancerTargetPreview.countryCode ?? 'Global'} • ${
+                            balancerTargetPreview.bandwidthLimitBytes == null
+                              ? t('settings.balancer.unlimited_bandwidth')
+                              : `${Math.round((balancerTargetPreview.bandwidthUsageRatio ?? 0) * 1000) / 10}%`
+                          }`
+                        : `${balancerTargetPreview.countryCode ?? 'Global'} • score ${balancerTargetPreview.loadScore}`
                       : t('settings.balancer.no_target_desc')}
                 </p>
               </div>
@@ -1137,6 +1148,29 @@ export default function SettingsPage() {
                   {t('settings.balancer.preview_overloaded_desc')}
                 </p>
               </div>
+            </div>
+
+            <div className="space-y-2">
+              <Label>{t('settings.balancer.assignment_algorithm')}</Label>
+              <Select
+                value={balancerPolicyForm.assignmentAlgorithm}
+                onValueChange={(value: 'WEIGHTED' | 'LOWEST_BANDWIDTH_RATIO') =>
+                  setBalancerPolicyForm((current) => ({ ...current, assignmentAlgorithm: value }))
+                }
+              >
+                <SelectTrigger>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="WEIGHTED">{t('settings.balancer.assignment_algorithm_weighted')}</SelectItem>
+                  <SelectItem value="LOWEST_BANDWIDTH_RATIO">{t('settings.balancer.assignment_algorithm_bandwidth')}</SelectItem>
+                </SelectContent>
+              </Select>
+              <p className="text-xs text-muted-foreground">
+                {balancerPolicyForm.assignmentAlgorithm === 'LOWEST_BANDWIDTH_RATIO'
+                  ? t('settings.balancer.assignment_algorithm_bandwidth_desc')
+                  : t('settings.balancer.assignment_algorithm_weighted_desc')}
+              </p>
             </div>
 
             <div className="grid gap-4 md:grid-cols-2">

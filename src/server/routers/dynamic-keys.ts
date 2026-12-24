@@ -60,7 +60,11 @@ import {
   sendDynamicKeySharePageToTelegram,
 } from '@/lib/services/telegram-bot';
 import { sendTelegramMessage } from '@/lib/services/telegram-runtime';
-import { getServerLoadStats } from '@/lib/services/load-balancer';
+import {
+  selectLeastLoadedServer,
+  selectServersForDynamicKey,
+} from '@/lib/services/load-balancer';
+import { canAssignKeysToServer } from '@/lib/services/server-lifecycle';
 import {
   resetDynamicKeyBandwidthAlertState,
   sendManualDynamicKeyBandwidthAlert,
@@ -2322,6 +2326,67 @@ export const dynamicKeysRouter = router({
     }),
 
   /**
+   * Recommend servers for a dynamic key using the configured assignment algorithm.
+   */
+  recommendServer: adminProcedure
+    .input(z.object({
+      dakId: z.string().optional(),
+      serverTagIds: z.array(z.string()).optional(),
+      preferredServerIds: z.array(z.string()).optional(),
+      preferredCountryCodes: z.array(z.string()).optional(),
+      preferredRegionMode: z.enum(['PREFER', 'ONLY']).optional(),
+      count: z.number().int().min(1).max(10).default(3),
+    }).optional())
+    .query(async ({ input }) => {
+      let serverTagIds = input?.serverTagIds;
+      let preferredServerIds = input?.preferredServerIds;
+      let preferredCountryCodes = input?.preferredCountryCodes;
+      let preferredRegionMode = input?.preferredRegionMode;
+
+      if (input?.dakId) {
+        const dak = await db.dynamicAccessKey.findUnique({
+          where: { id: input.dakId },
+          select: {
+            serverTagsJson: true,
+            preferredServerIdsJson: true,
+            preferredCountryCodesJson: true,
+            preferredRegionMode: true,
+          },
+        });
+
+        if (!dak) {
+          throw new TRPCError({
+            code: 'NOT_FOUND',
+            message: 'Dynamic Access Key not found',
+          });
+        }
+
+        const preferences = parseDynamicRoutingPreferences({
+          preferredServerIdsJson: dak.preferredServerIdsJson,
+          preferredCountryCodesJson: dak.preferredCountryCodesJson,
+          preferredRegionMode: dak.preferredRegionMode,
+        });
+        serverTagIds = serverTagIds ?? (JSON.parse(dak.serverTagsJson || '[]') as string[]);
+        preferredServerIds = preferredServerIds ?? preferences.preferredServerIds;
+        preferredCountryCodes = preferredCountryCodes ?? preferences.preferredCountryCodes;
+        preferredRegionMode = preferredRegionMode ?? preferences.preferredRegionMode;
+      }
+
+      const servers = await selectServersForDynamicKey({
+        serverTagIds,
+        preferredServerIds,
+        preferredCountryCodes,
+        preferredCountryMode: preferredRegionMode,
+        count: input?.count ?? 3,
+      });
+
+      return {
+        selected: servers[0] ?? null,
+        servers,
+      };
+    }),
+
+  /**
    * Create a new Dynamic Access Key
    */
   create: adminProcedure
@@ -2350,11 +2415,13 @@ export const dynamicKeysRouter = router({
         routingPreferences.preferredServerIds.length > 0 || routingPreferences.preferredCountryCodes.length > 0;
       let loadBalancerAlgorithm = input.loadBalancerAlgorithm;
       if (!hasManualPreferences) {
-        const loadStats = await getServerLoadStats(input.serverTagIds);
-        const autoPreferredServerIds = loadStats
-          .filter((server) => server.isAssignable)
-          .slice(0, 3)
-          .map((server) => server.serverId);
+        const autoPreferredServers = await selectServersForDynamicKey({
+          serverTagIds: input.serverTagIds,
+          preferredCountryCodes: routingPreferences.preferredCountryCodes,
+          preferredCountryMode: routingPreferences.preferredRegionMode,
+          count: 3,
+        });
+        const autoPreferredServerIds = autoPreferredServers.map((server) => server.serverId);
         if (autoPreferredServerIds.length > 0) {
           routingPreferences = normalizeDynamicRoutingPreferences({
             preferredServerIds: autoPreferredServerIds,
@@ -3533,7 +3600,8 @@ export const dynamicKeysRouter = router({
     .input(
       z.object({
         dakId: z.string(),
-        keyId: z.string(),
+        keyId: z.string().optional(),
+        autoSelect: z.boolean().optional(),
       })
     )
     .mutation(async ({ input }) => {
@@ -3549,9 +3617,57 @@ export const dynamicKeysRouter = router({
         });
       }
 
+      let keyId = input.keyId ?? null;
+
+      if (!keyId) {
+        if (!input.autoSelect) {
+          throw new TRPCError({
+            code: 'BAD_REQUEST',
+            message: 'Choose an access key or enable automatic server selection.',
+          });
+        }
+
+        const preferences = parseDynamicRoutingPreferences({
+          preferredServerIdsJson: dak.preferredServerIdsJson,
+          preferredCountryCodesJson: dak.preferredCountryCodesJson,
+          preferredRegionMode: dak.preferredRegionMode,
+        });
+        const recommendedServers = await selectServersForDynamicKey({
+          serverTagIds: JSON.parse(dak.serverTagsJson || '[]') as string[],
+          preferredServerIds: preferences.preferredServerIds,
+          preferredCountryCodes: preferences.preferredCountryCodes,
+          preferredCountryMode: preferences.preferredRegionMode,
+        });
+        const rankedServerIds = recommendedServers.map((server) => server.serverId);
+        const unattachedKeys = await db.accessKey.findMany({
+          where: {
+            status: 'ACTIVE',
+            dynamicKeyId: null,
+            ...(rankedServerIds.length > 0 ? { serverId: { in: rankedServerIds } } : {}),
+          },
+          select: {
+            id: true,
+            serverId: true,
+          },
+        });
+
+        const selectedKey = rankedServerIds
+          .map((serverId) => unattachedKeys.find((key) => key.serverId === serverId))
+          .find((key) => Boolean(key));
+
+        if (!selectedKey) {
+          throw new TRPCError({
+            code: 'BAD_REQUEST',
+            message: 'No unattached access key is available on a recommended server.',
+          });
+        }
+
+        keyId = selectedKey.id;
+      }
+
       // Verify AccessKey exists
       const key = await db.accessKey.findUnique({
-        where: { id: input.keyId },
+        where: { id: keyId },
       });
 
       if (!key) {
@@ -3571,11 +3687,130 @@ export const dynamicKeysRouter = router({
 
       // Attach the key
       await db.accessKey.update({
-        where: { id: input.keyId },
+        where: { id: keyId },
         data: { dynamicKeyId: input.dakId },
       });
 
-      return { success: true };
+      return { success: true, keyId };
+    }),
+
+  /**
+   * Create a new access key on the recommended server and attach it to a dynamic key.
+   */
+  createAndAttachKey: adminProcedure
+    .input(z.object({
+      dakId: z.string(),
+      name: z.string().min(1).max(100).optional(),
+      serverId: z.string().optional().nullable(),
+    }))
+    .mutation(async ({ input }) => {
+      const dak = await db.dynamicAccessKey.findUnique({
+        where: { id: input.dakId },
+      });
+
+      if (!dak) {
+        throw new TRPCError({
+          code: 'NOT_FOUND',
+          message: 'Dynamic Access Key not found',
+        });
+      }
+
+      const preferences = parseDynamicRoutingPreferences({
+        preferredServerIdsJson: dak.preferredServerIdsJson,
+        preferredCountryCodesJson: dak.preferredCountryCodesJson,
+        preferredRegionMode: dak.preferredRegionMode,
+      });
+      const serverTagIds = JSON.parse(dak.serverTagsJson || '[]') as string[];
+
+      let targetServerId = input.serverId ?? null;
+      if (!targetServerId) {
+        const recommended = await selectLeastLoadedServer({
+          serverTagIds,
+          preferredServerIds: preferences.preferredServerIds,
+          preferredCountryCodes: preferences.preferredCountryCodes,
+          preferredCountryMode: preferences.preferredRegionMode,
+        });
+        if (!recommended) {
+          throw new TRPCError({
+            code: 'BAD_REQUEST',
+            message: 'No assignable server is available for automatic placement.',
+          });
+        }
+        targetServerId = recommended.serverId;
+      }
+
+      const server = await db.server.findUnique({
+        where: { id: targetServerId },
+      });
+
+      if (!server) {
+        throw new TRPCError({
+          code: 'NOT_FOUND',
+          message: 'Server not found',
+        });
+      }
+
+      const assignmentCheck = canAssignKeysToServer(server, {
+        allowDraining: Boolean(input.serverId),
+      });
+      if (!assignmentCheck.allowed) {
+        throw new TRPCError({
+          code: 'BAD_REQUEST',
+          message: assignmentCheck.reason,
+        });
+      }
+
+      const keyName = input.name?.trim() || `${dak.name} backend`;
+      const client = createOutlineClient(server.apiUrl, server.apiCertSha256);
+
+      try {
+        const outlineKey = await client.createAccessKey({
+          name: keyName,
+          method: dak.method || undefined,
+        });
+
+        if (dak.dataLimitBytes) {
+          await client.setAccessKeyDataLimit(outlineKey.id, Number(dak.dataLimitBytes));
+        }
+
+        const accessKey = await db.accessKey.create({
+          data: {
+            outlineKeyId: outlineKey.id,
+            name: keyName,
+            email: dak.email,
+            telegramId: dak.telegramId,
+            notes: dak.notes,
+            userId: dak.userId,
+            serverId: server.id,
+            dynamicKeyId: dak.id,
+            accessUrl: decorateOutlineAccessUrl(outlineKey.accessUrl, keyName),
+            password: outlineKey.password,
+            port: outlineKey.port,
+            method: outlineKey.method,
+            dataLimitBytes: dak.dataLimitBytes,
+            dataLimitResetStrategy: dak.dataLimitResetStrategy,
+            expirationType: dak.expirationType,
+            expiresAt: dak.expiresAt,
+            durationDays: dak.durationDays,
+            status: dak.status === 'ACTIVE' ? 'ACTIVE' : 'DISABLED',
+            prefix: dak.prefix,
+            subscriptionToken: generateRandomString(32),
+          },
+        });
+
+        return {
+          id: accessKey.id,
+          name: accessKey.name,
+          serverId: server.id,
+          serverName: server.name,
+        };
+      } catch (error) {
+        logger.error('Failed to create and attach access key:', error);
+        throw new TRPCError({
+          code: 'INTERNAL_SERVER_ERROR',
+          message: 'Failed to create access key on the selected server.',
+        });
+      }
     }),
 
   /**

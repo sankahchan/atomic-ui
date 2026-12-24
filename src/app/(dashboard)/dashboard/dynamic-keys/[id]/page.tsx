@@ -3400,6 +3400,14 @@ export default function DynamicKeyDetailPage() {
   });
 
   // Attach key mutation
+  const recommendedServerQuery = trpc.dynamicKeys.recommendServer.useQuery({
+    dakId,
+    count: 3,
+  }, {
+    enabled: attachDialogOpen && Boolean(dakId),
+    refetchOnWindowFocus: false,
+  });
+
   const attachKeyMutation = trpc.dynamicKeys.attachKey.useMutation({
     onSuccess: () => {
       toast({
@@ -3414,6 +3422,28 @@ export default function DynamicKeyDetailPage() {
     onError: (error) => {
       toast({
         title: 'Error attaching key',
+        description: error.message,
+        variant: 'destructive',
+      });
+    },
+  });
+
+  const createAndAttachKeyMutation = trpc.dynamicKeys.createAndAttachKey.useMutation({
+    onSuccess: (result) => {
+      toast({
+        title: isMyanmar ? 'သော့ ဖန်တီးပြီး ချိတ်ပြီးပါပြီ' : 'Key created and attached',
+        description: isMyanmar
+          ? `${result.serverName} ပေါ်တွင် backend သော့အသစ်ကို ဖန်တီးပြီး ဤ dynamic key နှင့် ချိတ်ပြီးပါပြီ။`
+          : `Created a new backend key on ${result.serverName} and attached it to this dynamic key.`,
+      });
+      setAttachDialogOpen(false);
+      setSelectedKeyId('');
+      refetch();
+      refetchAvailableKeys();
+    },
+    onError: (error) => {
+      toast({
+        title: isMyanmar ? 'သော့ ဖန်တီး၍ မချိတ်နိုင်ပါ' : 'Could not create and attach a key',
         description: error.message,
         variant: 'destructive',
       });
@@ -4408,6 +4438,41 @@ export default function DynamicKeyDetailPage() {
                     : 'Only active keys that are not already attached to another dynamic key can be selected here.'}
                 </DialogSectionDescription>
               </DialogSectionHeader>
+              <div className="space-y-2 rounded-xl border border-border/60 bg-muted/20 p-3">
+                <p className="text-sm font-medium">
+                  {isMyanmar ? 'အကြံပြုထားသော ဆာဗာ' : 'Recommended server'}
+                </p>
+                <p className="text-xs text-muted-foreground">
+                  {recommendedServerQuery.isLoading
+                    ? (isMyanmar ? 'လက်ရှိ ဆာဗာဝန်အားကို စစ်ဆေးနေသည်...' : 'Checking current server load...')
+                    : recommendedServerQuery.data?.selected
+                      ? (isMyanmar
+                        ? `${recommendedServerQuery.data.selected.serverName} ကို လက်ရှိ ချိန်ညှိမှု မူဝါဒအရ ရွေးထားသည်။`
+                        : `${recommendedServerQuery.data.selected.serverName} is the current smart-assignment target.`)
+                      : (isMyanmar ? 'ယခု နေရာချနိုင်သော ဆာဗာ မရှိပါ။' : 'No assignable server is available right now.')}
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={!recommendedServerQuery.data?.selected || createAndAttachKeyMutation.isPending}
+                    onClick={() => dak && createAndAttachKeyMutation.mutate({ dakId: dak.id })}
+                  >
+                    {createAndAttachKeyMutation.isPending && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
+                    {isMyanmar ? 'အကြံပြုဆာဗာပေါ်တွင် သော့ဖန်တီးပြီး ချိတ်မည်' : 'Create key on recommended server'}
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={attachKeyMutation.isPending}
+                    onClick={() => dak && attachKeyMutation.mutate({ dakId: dak.id, autoSelect: true })}
+                  >
+                    {isMyanmar ? 'အကြံပြုဆာဗာမှ သော့ကို အလိုအလျောက် ချိတ်မည်' : 'Attach a key from the recommended server'}
+                  </Button>
+                </div>
+              </div>
               <div className="space-y-2">
                 <Label>{isMyanmar ? 'အသုံးပြုခွင့်သော့ကို ရွေးပါ' : 'Select access key'}</Label>
                 <Select
