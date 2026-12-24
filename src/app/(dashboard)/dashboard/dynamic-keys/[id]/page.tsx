@@ -4466,7 +4466,7 @@ export default function DynamicKeyDetailPage() {
                     type="button"
                     variant="outline"
                     size="sm"
-                    disabled={attachKeyMutation.isPending}
+                    disabled={!recommendedServerQuery.data?.selected || attachKeyMutation.isPending}
                     onClick={() => dak && attachKeyMutation.mutate({ dakId: dak.id, autoSelect: true })}
                   >
                     {isMyanmar ? 'အကြံပြုဆာဗာမှ သော့ကို အလိုအလျောက် ချိတ်မည်' : 'Attach a key from the recommended server'}
