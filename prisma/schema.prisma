@@ -79,6 +79,7 @@ model Server {
   isDefault          Boolean   @default(false)
   isActive           Boolean   @default(true)
   maxKeys            Int?
+  bandwidthLimitBytes BigInt? // Null = unlimited. 0 = no remaining bandwidth capacity.
   lifecycleMode      String    @default("ACTIVE") // ACTIVE, DRAINING, MAINTENANCE
   allowManualAssignmentsWhenDraining Boolean @default(false)
   lifecycleNote      String?

@@ -59,6 +59,7 @@ const updateServerSchema = z.object({
   allowManualAssignmentsWhenDraining: z.boolean().optional(),
   lifecycleNote: z.string().max(280).optional().nullable(),
   maxKeys: z.number().int().positive().optional().nullable(),
+  bandwidthLimitGB: z.number().min(0).optional().nullable(),
   tagIds: z.array(z.string()).optional(),
 });
 
@@ -489,7 +490,12 @@ export const serversRouter = router({
     .input(updateServerSchema)
     .mutation(async ({ ctx, input }) => {
       assertOutageManageScope(ctx.user.adminScope);
-      const { id, tagIds, ...data } = input;
+      const { id, tagIds, bandwidthLimitGB, ...data } = input;
+      const bandwidthLimitBytes = bandwidthLimitGB === undefined
+        ? undefined
+        : bandwidthLimitGB == null
+          ? null
+          : BigInt(Math.floor(bandwidthLimitGB * 1024 * 1024 * 1024));
 
       // Check if the server exists
       const existing = await db.server.findUnique({
@@ -516,6 +522,7 @@ export const serversRouter = router({
         where: { id },
         data: {
           ...data,
+          ...(bandwidthLimitBytes !== undefined ? { bandwidthLimitBytes } : {}),
           ...(data.lifecycleMode || data.lifecycleNote !== undefined
             ? {
                 lifecycleChangedAt: new Date(),
@@ -2031,6 +2038,7 @@ export const serversRouter = router({
         isDefault: s.isDefault,
         isActive: s.isActive,
         maxKeys: s.maxKeys,
+        bandwidthLimitBytes: s.bandwidthLimitBytes?.toString() ?? null,
         lifecycleMode: s.lifecycleMode,
         lifecycleNote: s.lifecycleNote,
         sortOrder: s.sortOrder,

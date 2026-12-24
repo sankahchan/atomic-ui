@@ -14,6 +14,7 @@ import { canAssignKeysToServer } from '@/lib/services/server-lifecycle';
 import { writeAuditLog } from '@/lib/audit';
 
 export type LoadBalancerAlgorithm = 'IP_HASH' | 'RANDOM' | 'ROUND_ROBIN' | 'LEAST_LOAD';
+export type AssignmentAlgorithm = 'WEIGHTED' | 'LOWEST_BANDWIDTH_RATIO';
 
 const ACTIVE_KEY_STATUSES = ['ACTIVE', 'PENDING'] as const;
 const OVERLOAD_SCORE_THRESHOLD = 68;
@@ -34,6 +35,7 @@ export interface ServerBalancerPolicy {
   maxRecommendationsPerRun: number;
   maxAutoMoveKeysPerRun: number;
   minAutoApplyLoadDelta: number;
+  assignmentAlgorithm: AssignmentAlgorithm;
 }
 
 const serverBalancerPolicySchema = z.object({
@@ -45,6 +47,7 @@ const serverBalancerPolicySchema = z.object({
   maxRecommendationsPerRun: z.number().int().min(1).max(10).default(3),
   maxAutoMoveKeysPerRun: z.number().int().min(1).max(5).default(2),
   minAutoApplyLoadDelta: z.number().int().min(5).max(50).default(18),
+  assignmentAlgorithm: z.enum(['WEIGHTED', 'LOWEST_BANDWIDTH_RATIO']).default('WEIGHTED'),
 });
 
 export const DEFAULT_SERVER_BALANCER_POLICY: ServerBalancerPolicy = {
@@ -56,6 +59,7 @@ export const DEFAULT_SERVER_BALANCER_POLICY: ServerBalancerPolicy = {
   maxRecommendationsPerRun: 3,
   maxAutoMoveKeysPerRun: 2,
   minAutoApplyLoadDelta: 18,
+  assignmentAlgorithm: 'WEIGHTED',
 };
 
 export interface ServerLoadInfo {
@@ -71,6 +75,8 @@ export interface ServerLoadInfo {
   isAssignable: boolean;
   assignmentReason: string | null;
   countryCode?: string | null;
+  bandwidthLimitBytes: number | null;
+  bandwidthUsageRatio: number | null;
 }
 
 export interface SmartAssignmentTarget extends ServerLoadInfo {
@@ -81,7 +87,9 @@ export interface SelectLeastLoadedServerOptions {
   serverTagIds?: string[];
   preferredCountryCodes?: string[];
   preferredCountryMode?: RegionPreferenceMode;
+  preferredServerIds?: string[];
   usePolicy?: boolean;
+  assignmentAlgorithm?: AssignmentAlgorithm;
 }
 
 export interface RebalanceRecommendation {
@@ -138,9 +146,11 @@ interface ServerDataset {
   isActive: boolean;
   lifecycleMode: string;
   maxKeys: number | null;
+  bandwidthLimitBytes: number | null;
   activeKeyCount: number;
   totalBandwidthBytes: number;
   loadScore: number;
+  bandwidthUsageRatio: number | null;
   capacityPercent: number | null;
   availableSlots: number | null;
   isAssignable: boolean;
@@ -155,6 +165,7 @@ interface RawServerMetrics {
   isActive: boolean;
   lifecycleMode: string | null;
   maxKeys: number | null;
+  bandwidthLimitBytes: number | null;
   activeKeyCount: number;
   totalBandwidthBytes: number;
   keys: ServerDatasetKey[];
@@ -168,6 +179,7 @@ export interface ServerRankingInput {
   isActive: boolean;
   lifecycleMode?: string | null;
   maxKeys?: number | null;
+  bandwidthLimitBytes?: number | null;
   countryCode?: string | null;
 }
 
@@ -291,6 +303,77 @@ function getAvailableSlots(activeKeyCount: number, maxKeys: number | null | unde
   return Math.max(maxKeys - activeKeyCount, 0);
 }
 
+function normalizeBandwidthLimitBytes(limit: number | null | undefined) {
+  if (limit == null || Number.isNaN(limit)) {
+    return null;
+  }
+
+  return limit;
+}
+
+export function getUnlimitedBandwidthReferenceBytes(
+  servers: Array<{ totalBandwidthBytes: number; bandwidthLimitBytes?: number | null }>,
+) {
+  const limitedCaps = servers
+    .map((server) => normalizeBandwidthLimitBytes(server.bandwidthLimitBytes))
+    .filter((limit): limit is number => limit !== null && limit > 0);
+  const maxUsed = Math.max(...servers.map((server) => server.totalBandwidthBytes), 1);
+  const maxLimit = limitedCaps.length > 0 ? Math.max(...limitedCaps) : 0;
+  return Math.max(maxLimit, maxUsed, 1);
+}
+
+/**
+ * Bandwidth usage ratio used by the lowest-ratio assignment algorithm.
+ * Unlimited servers (null limit) are scored against a shared reference so they
+ * can be compared with capped servers. Zero or negative limits are treated as
+ * exhausted.
+ */
+export function calculateBandwidthUsageRatio(
+  usedBytes: number,
+  bandwidthLimitBytes: number | null | undefined,
+  unlimitedReferenceBytes: number,
+): number {
+  const limit = normalizeBandwidthLimitBytes(bandwidthLimitBytes);
+  if (limit === null) {
+    return usedBytes / Math.max(unlimitedReferenceBytes, 1);
+  }
+
+  if (limit <= 0) {
+    return Number.POSITIVE_INFINITY;
+  }
+
+  return usedBytes / limit;
+}
+
+function getBandwidthAssignmentBlock(
+  usedBytes: number,
+  bandwidthLimitBytes: number | null | undefined,
+) {
+  const limit = normalizeBandwidthLimitBytes(bandwidthLimitBytes);
+  if (limit === null) {
+    return null;
+  }
+
+  if (limit <= 0) {
+    return 'Server has a zero bandwidth limit.';
+  }
+
+  if (usedBytes >= limit) {
+    return 'Server reached its bandwidth limit.';
+  }
+
+  return null;
+}
+
+function compareNullableRatio(left: number | null, right: number | null) {
+  const leftValue = left ?? Number.POSITIVE_INFINITY;
+  const rightValue = right ?? Number.POSITIVE_INFINITY;
+  if (leftValue === rightValue) {
+    return 0;
+  }
+  return leftValue - rightValue;
+}
+
 export function calculateLoadScore(
   activeKeys: number,
   totalBandwidthBytes: number,
@@ -322,12 +405,12 @@ export function calculateLoadScore(
   return roundToSingleDecimal(Math.min(100, score * 100));
 }
 
-export function rankServersForAssignment<T extends ServerRankingInput>(servers: T[]): Array<T & Omit<ServerLoadInfo, 'serverId' | 'serverName' | 'activeKeyCount' | 'totalBandwidthBytes' | 'isActive' | 'countryCode'>> {
-  if (servers.length === 0) {
-    return [];
-  }
+type RankedServer<T extends ServerRankingInput> = T & Omit<ServerLoadInfo, 'serverId' | 'serverName' | 'activeKeyCount' | 'totalBandwidthBytes' | 'isActive' | 'countryCode'>;
 
-  const prepared = servers.map((server) => {
+function prepareServersForAssignment<T extends ServerRankingInput>(servers: T[]) {
+  const unlimitedReferenceBytes = getUnlimitedBandwidthReferenceBytes(servers);
+
+  return servers.map((server) => {
     const capacityPercent = getCapacityPercent(server.activeKeyCount, server.maxKeys ?? null);
     const availableSlots = getAvailableSlots(server.activeKeyCount, server.maxKeys ?? null);
     const assignmentCheck = canAssignKeysToServer({
@@ -335,21 +418,34 @@ export function rankServersForAssignment<T extends ServerRankingInput>(servers: 
       lifecycleMode: server.lifecycleMode ?? 'ACTIVE',
     });
     const isAtCapacity = availableSlots !== null && availableSlots <= 0;
+    const bandwidthLimitBytes = normalizeBandwidthLimitBytes(server.bandwidthLimitBytes);
+    const bandwidthBlock = getBandwidthAssignmentBlock(server.totalBandwidthBytes, bandwidthLimitBytes);
+    const bandwidthUsageRatio = calculateBandwidthUsageRatio(
+      server.totalBandwidthBytes,
+      bandwidthLimitBytes,
+      unlimitedReferenceBytes,
+    );
 
     return {
       ...server,
       lifecycleMode: server.lifecycleMode ?? 'ACTIVE',
       capacityPercent,
       availableSlots,
-      isAssignable: assignmentCheck.allowed && !isAtCapacity,
+      bandwidthLimitBytes,
+      bandwidthUsageRatio,
+      isAssignable: assignmentCheck.allowed && !isAtCapacity && !bandwidthBlock,
       assignmentReason: !assignmentCheck.allowed
         ? assignmentCheck.reason
         : isAtCapacity
           ? 'Server reached max key capacity.'
-          : null,
+          : bandwidthBlock,
     };
   });
+}
 
+function withWeightedLoadScores<T extends ReturnType<typeof prepareServersForAssignment<ServerRankingInput>>[number]>(
+  prepared: T[],
+) {
   const maxKeysAcrossServers = Math.max(...prepared.map((server) => server.activeKeyCount), 1);
   const maxBandwidthAcrossServers = Math.max(...prepared.map((server) => server.totalBandwidthBytes), 1);
   const maxCapacityAcrossServers = Math.max(
@@ -358,18 +454,25 @@ export function rankServersForAssignment<T extends ServerRankingInput>(servers: 
     1,
   );
 
-  return prepared
-    .map((server) => ({
-      ...server,
-      loadScore: calculateLoadScore(
-        server.activeKeyCount,
-        server.totalBandwidthBytes,
-        maxKeysAcrossServers,
-        maxBandwidthAcrossServers,
-        server.capacityPercent,
-        maxCapacityAcrossServers,
-      ),
-    }))
+  return prepared.map((server) => ({
+    ...server,
+    loadScore: calculateLoadScore(
+      server.activeKeyCount,
+      server.totalBandwidthBytes,
+      maxKeysAcrossServers,
+      maxBandwidthAcrossServers,
+      server.capacityPercent,
+      maxCapacityAcrossServers,
+    ),
+  }));
+}
+
+export function rankServersForAssignment<T extends ServerRankingInput>(servers: T[]): Array<RankedServer<T>> {
+  if (servers.length === 0) {
+    return [];
+  }
+
+  return withWeightedLoadScores(prepareServersForAssignment(servers))
     .sort((left, right) => {
       if (left.isAssignable !== right.isAssignable) {
         return left.isAssignable ? -1 : 1;
@@ -385,6 +488,71 @@ export function rankServersForAssignment<T extends ServerRankingInput>(servers: 
 
       return left.serverName.localeCompare(right.serverName);
     });
+}
+
+export function rankServersByLowestBandwidthRatio<T extends ServerRankingInput>(servers: T[]): Array<RankedServer<T>> {
+  if (servers.length === 0) {
+    return [];
+  }
+
+  return withWeightedLoadScores(prepareServersForAssignment(servers))
+    .sort((left, right) => {
+      if (left.isAssignable !== right.isAssignable) {
+        return left.isAssignable ? -1 : 1;
+      }
+
+      const ratioOrder = compareNullableRatio(left.bandwidthUsageRatio, right.bandwidthUsageRatio);
+      if (ratioOrder !== 0) {
+        return ratioOrder;
+      }
+
+      if (left.totalBandwidthBytes !== right.totalBandwidthBytes) {
+        return left.totalBandwidthBytes - right.totalBandwidthBytes;
+      }
+
+      if ((left.availableSlots ?? Number.MAX_SAFE_INTEGER) !== (right.availableSlots ?? Number.MAX_SAFE_INTEGER)) {
+        return (right.availableSlots ?? Number.MAX_SAFE_INTEGER) - (left.availableSlots ?? Number.MAX_SAFE_INTEGER);
+      }
+
+      return left.serverName.localeCompare(right.serverName);
+    });
+}
+
+export function rankServersForAssignmentAlgorithm<T extends ServerRankingInput>(
+  servers: T[],
+  algorithm: AssignmentAlgorithm = 'WEIGHTED',
+): Array<RankedServer<T>> {
+  return algorithm === 'LOWEST_BANDWIDTH_RATIO'
+    ? rankServersByLowestBandwidthRatio(servers)
+    : rankServersForAssignment(servers);
+}
+
+export function selectServersForDynamicKeyAssignment<T extends ServerRankingInput>(
+  servers: T[],
+  options?: {
+    assignmentAlgorithm?: AssignmentAlgorithm;
+    preferredServerIds?: string[];
+    preferredCountryCodes?: string[];
+    preferredCountryMode?: RegionPreferenceMode;
+    count?: number;
+  },
+): Array<RankedServer<T>> {
+  const ranked = rankServersForAssignmentAlgorithm(
+    servers,
+    options?.assignmentAlgorithm ?? DEFAULT_SERVER_BALANCER_POLICY.assignmentAlgorithm,
+  );
+  const assignable = ranked.filter((server) => server.isAssignable);
+  const preferredServerIds = options?.preferredServerIds ?? [];
+  const preferredPool = preferredServerIds.length > 0
+    ? assignable.filter((server) => preferredServerIds.includes(server.serverId))
+    : assignable;
+  const countryFiltered = applyCountryPreference(
+    preferredPool.length > 0 ? preferredPool : assignable,
+    options?.preferredCountryCodes ?? [],
+    options?.preferredCountryMode ?? 'PREFER',
+  );
+  const count = options?.count ?? countryFiltered.length;
+  return countryFiltered.slice(0, Math.max(count, 0));
 }
 
 function sortMovableKeys(keys: RebalanceCandidateInput['keys']) {
@@ -608,6 +776,7 @@ async function fetchServerDataset(serverTagIds?: string[], serverIds?: string[])
     isActive: server.isActive,
     lifecycleMode: server.lifecycleMode ?? 'ACTIVE',
     maxKeys: server.maxKeys ?? null,
+    bandwidthLimitBytes: server.bandwidthLimitBytes == null ? null : Number(server.bandwidthLimitBytes),
     activeKeyCount: server._count.accessKeys,
     totalBandwidthBytes: server.accessKeys.reduce((sum, key) => sum + Number(key.usedBytes), 0),
     keys: server.accessKeys,
@@ -629,9 +798,11 @@ async function fetchServerDataset(serverTagIds?: string[], serverIds?: string[])
       isActive: server.isActive,
       lifecycleMode: rank.lifecycleMode,
       maxKeys: server.maxKeys,
+      bandwidthLimitBytes: rank.bandwidthLimitBytes,
       activeKeyCount: server.activeKeyCount,
       totalBandwidthBytes: server.totalBandwidthBytes,
       loadScore: rank.loadScore,
+      bandwidthUsageRatio: rank.bandwidthUsageRatio,
       capacityPercent: rank.capacityPercent,
       availableSlots: rank.availableSlots,
       isAssignable: rank.isAssignable,
@@ -660,6 +831,8 @@ export async function getServerLoadStats(serverTagIds?: string[]): Promise<Serve
     isAssignable: server.isAssignable,
     assignmentReason: server.assignmentReason,
     countryCode: server.countryCode,
+    bandwidthLimitBytes: server.bandwidthLimitBytes,
+    bandwidthUsageRatio: server.bandwidthUsageRatio,
   }));
 }
 
@@ -676,11 +849,16 @@ export async function selectLeastLoadedServer(
 
   const preferredCountryCodes = normalizedOptions.preferredCountryCodes ?? policy.preferredCountryCodes;
   const preferredCountryMode = normalizedOptions.preferredCountryMode ?? policy.preferredCountryMode;
+  const assignmentAlgorithm = normalizedOptions.assignmentAlgorithm ?? policy.assignmentAlgorithm;
 
   const loadStats = await getServerLoadStats(normalizedOptions.serverTagIds);
-  const assignable = loadStats.filter((server) => server.isAssignable);
-  const candidates = applyCountryPreference(assignable, preferredCountryCodes, preferredCountryMode);
-  const selected = candidates[0];
+  const selected = selectServersForDynamicKeyAssignment(loadStats, {
+    assignmentAlgorithm,
+    preferredServerIds: normalizedOptions.preferredServerIds,
+    preferredCountryCodes,
+    preferredCountryMode,
+    count: 1,
+  })[0];
 
   if (!selected) {
     return null;
@@ -691,7 +869,11 @@ export async function selectLeastLoadedServer(
       ? `${selected.capacityPercent}% capacity used`
       : 'No max-key cap configured',
     `${selected.activeKeyCount} active keys`,
-    `load score ${selected.loadScore}`,
+    assignmentAlgorithm === 'LOWEST_BANDWIDTH_RATIO'
+      ? selected.bandwidthUsageRatio === null || !Number.isFinite(selected.bandwidthUsageRatio)
+        ? 'unlimited or exhausted bandwidth capacity'
+        : `bandwidth usage ratio ${(selected.bandwidthUsageRatio * 100).toFixed(1)}%`
+      : `load score ${selected.loadScore}`,
   ];
 
   if (preferredCountryCodes.length > 0) {
@@ -708,6 +890,8 @@ export async function selectLeastLoadedServer(
     {
       serverId: selected.serverId,
       loadScore: selected.loadScore,
+      assignmentAlgorithm,
+      bandwidthUsageRatio: selected.bandwidthUsageRatio,
       activeKeyCount: selected.activeKeyCount,
       capacityPercent: selected.capacityPercent,
     },
@@ -717,6 +901,38 @@ export async function selectLeastLoadedServer(
     ...selected,
     reasons,
   };
+}
+
+export async function selectServersForDynamicKey(options?: {
+  serverTagIds?: string[];
+  preferredServerIds?: string[];
+  preferredCountryCodes?: string[];
+  preferredCountryMode?: RegionPreferenceMode;
+  count?: number;
+  assignmentAlgorithm?: AssignmentAlgorithm;
+}): Promise<SmartAssignmentTarget[]> {
+  const policy = await getServerBalancerPolicy();
+  const assignmentAlgorithm = options?.assignmentAlgorithm ?? policy.assignmentAlgorithm;
+  const loadStats = await getServerLoadStats(options?.serverTagIds);
+  const selected = selectServersForDynamicKeyAssignment(loadStats, {
+    assignmentAlgorithm,
+    preferredServerIds: options?.preferredServerIds,
+    preferredCountryCodes: options?.preferredCountryCodes ?? policy.preferredCountryCodes,
+    preferredCountryMode: options?.preferredCountryMode ?? policy.preferredCountryMode,
+    count: options?.count,
+  });
+
+  return selected.map((server) => ({
+    ...server,
+    reasons: [
+      assignmentAlgorithm === 'LOWEST_BANDWIDTH_RATIO'
+        ? server.bandwidthLimitBytes == null
+          ? 'Unlimited bandwidth capacity'
+          : `Bandwidth usage ratio ${((server.bandwidthUsageRatio ?? 0) * 100).toFixed(1)}%`
+        : `Load score ${server.loadScore}`,
+      `${server.activeKeyCount} active keys`,
+    ],
+  }));
 }
 
 export function isSafeAutoApplyRecommendation(
@@ -974,10 +1190,12 @@ export async function selectKeyByLeastLoad(
   });
 
   const serverIds = Array.from(serverGroups.keys());
+  const policy = await getServerBalancerPolicy();
   const loadStats = await getServerLoadStats();
-  const ranked = loadStats
-    .filter((server) => serverIds.includes(server.serverId))
-    .sort((left, right) => left.loadScore - right.loadScore);
+  const ranked = rankServersForAssignmentAlgorithm(
+    loadStats.filter((server) => serverIds.includes(server.serverId)),
+    policy.assignmentAlgorithm,
+  );
 
   const selectedServer = ranked[0];
   if (!selectedServer) {

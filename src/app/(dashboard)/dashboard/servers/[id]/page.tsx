@@ -305,6 +305,7 @@ export default function ServerDetailPage() {
   const [lifecycleMode, setLifecycleMode] = useState('ACTIVE');
   const [allowManualAssignmentsWhenDraining, setAllowManualAssignmentsWhenDraining] = useState(false);
   const [lifecycleNote, setLifecycleNote] = useState('');
+  const [bandwidthLimitGB, setBandwidthLimitGB] = useState('');
   const [outageTargetServerId, setOutageTargetServerId] = useState('none');
   const [outageGraceHours, setOutageGraceHours] = useState('3');
   const [outageNotifyUsers, setOutageNotifyUsers] = useState(true);
@@ -407,6 +408,24 @@ export default function ServerDetailPage() {
     onError: (error) => {
       toast({
         title: t('server_details.toast.delete_failed'),
+        description: error.message,
+        variant: 'destructive',
+      });
+    },
+  });
+  const bandwidthLimitMutation = trpc.servers.update.useMutation({
+    onSuccess: () => {
+      toast({
+        title: isMyanmar ? 'bandwidth ကန့်သတ်ချက်ကို သိမ်းပြီးပါပြီ' : 'Bandwidth limit saved',
+        description: isMyanmar
+          ? 'ဤဆာဗာအတွက် bandwidth အသုံးပြုမှုအချိုး တွက်ချက်မှုကို အပ်ဒိတ်လုပ်ပြီးပါပြီ။'
+          : 'Bandwidth usage ratio calculations were updated for this server.',
+      });
+      refetch();
+    },
+    onError: (error) => {
+      toast({
+        title: isMyanmar ? 'bandwidth ကန့်သတ်ချက်ကို သိမ်း၍ မရပါ' : 'Failed to save bandwidth limit',
         description: error.message,
         variant: 'destructive',
       });
@@ -521,6 +540,11 @@ export default function ServerDetailPage() {
     setLifecycleMode(server.lifecycleMode || 'ACTIVE');
     setAllowManualAssignmentsWhenDraining(server.allowManualAssignmentsWhenDraining ?? false);
     setLifecycleNote(server.lifecycleNote || '');
+    setBandwidthLimitGB(
+      server.bandwidthLimitBytes == null
+        ? ''
+        : String(Number(server.bandwidthLimitBytes) / (1024 * 1024 * 1024)),
+    );
     setLatencyThresholdMs(String(server.healthCheck?.latencyThresholdMs ?? 500));
     setSlowAutoDrainEnabled(server.healthCheck?.slowAutoDrainEnabled ?? true);
     setSlowAutoDrainThreshold(String(server.healthCheck?.slowAutoDrainThreshold ?? 3));
@@ -610,6 +634,28 @@ export default function ServerDetailPage() {
       allowManualAssignmentsWhenDraining: lifecycleMode === 'DRAINING',
       lifecycleNote: lifecycleNote.trim() || undefined,
     });
+  };
+
+  const handleSaveBandwidthLimit = () => {
+    const trimmed = bandwidthLimitGB.trim();
+    if (trimmed === '') {
+      bandwidthLimitMutation.mutate({ id: serverId, bandwidthLimitGB: null });
+      return;
+    }
+
+    const parsed = Number(trimmed);
+    if (!Number.isFinite(parsed) || parsed < 0) {
+      toast({
+        title: isMyanmar ? 'bandwidth ကန့်သတ်ချက် မမှန်ကန်ပါ' : 'Invalid bandwidth limit',
+        description: isMyanmar
+          ? 'ကန့်သတ်မထားရန် ဗလာထားပါ၊ သို့မဟုတ် 0 နှင့်အထက် GB တန်ဖိုး ထည့်ပါ။'
+          : 'Leave the field empty for unlimited bandwidth, or enter a GB value of 0 or more.',
+        variant: 'destructive',
+      });
+      return;
+    }
+
+    bandwidthLimitMutation.mutate({ id: serverId, bandwidthLimitGB: parsed });
   };
 
   const handleSaveSlowPolicy = () => {
@@ -1499,6 +1545,34 @@ export default function ServerDetailPage() {
                 {lifecycleMutation.isPending ? <Loader2 className="w-4 h-4 mr-2 animate-spin" /> : null}
                 {isMyanmar ? 'မုဒ်ကို သိမ်းမည်' : 'Save Mode'}
               </Button>
+
+              <div className="space-y-2 rounded-[1.1rem] border border-border/60 bg-background/40 p-3 dark:bg-white/[0.03]">
+                <Label htmlFor="bandwidthLimitGB">
+                  {isMyanmar ? 'bandwidth ကန့်သတ်ချက် (GB)' : 'Bandwidth limit (GB)'}
+                </Label>
+                <Input
+                  id="bandwidthLimitGB"
+                  type="number"
+                  min="0"
+                  step="0.1"
+                  placeholder={isMyanmar ? 'ကန့်သတ်မထားရန် ဗလာထားပါ' : 'Leave empty for unlimited'}
+                  value={bandwidthLimitGB}
+                  onChange={(e) => setBandwidthLimitGB(e.target.value)}
+                />
+                <p className="text-xs text-muted-foreground">
+                  {isMyanmar
+                    ? 'bandwidth အသုံးပြုမှုအချိုး အနည်းဆုံး နေရာချထားမှုသည် ဤကန့်သတ်ချက်ကို အသုံးပြုသည်။ 0 ဆိုသည်မှာ ဤဆာဗာတွင် လက်ကျန် bandwidth မရှိဟု သတ်မှတ်သည်။'
+                    : 'Lowest bandwidth usage ratio assignment uses this cap. A value of 0 marks the server as having no remaining bandwidth capacity.'}
+                </p>
+                <Button
+                  variant="outline"
+                  onClick={handleSaveBandwidthLimit}
+                  disabled={!canManageOutages || bandwidthLimitMutation.isPending}
+                >
+                  {bandwidthLimitMutation.isPending ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}
+                  {isMyanmar ? 'bandwidth ကန့်သတ်ချက် သိမ်းမည်' : 'Save bandwidth limit'}
+                </Button>
+              </div>
             </CardContent>
           </Card>
 
