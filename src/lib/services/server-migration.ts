@@ -38,6 +38,27 @@ export interface MigrationResult {
   results: MigrationKeyResult[];
 }
 
+export interface MigrationTargetKey {
+  id: string;
+  name: string;
+}
+
+export interface MigrationLiveProgress {
+  total: number;
+  processed: number;
+  migrated: number;
+  failed: number;
+  currentKeyId: string | null;
+  currentKeyName: string | null;
+  lastResult: MigrationKeyResult | null;
+  results: MigrationKeyResult[];
+}
+
+export interface MigrateKeysOptions {
+  onKeyStart?: (key: MigrationTargetKey) => void | Promise<void>;
+  onProgress?: (progress: MigrationLiveProgress) => void | Promise<void>;
+}
+
 export interface MigrationPreview {
   sourceServer: {
     id: string;
@@ -415,6 +436,100 @@ export async function replaceAccessKeyServer(
 // ────────────────────────────────────────────────
 
 /**
+ * Resolve the keys that a bulk migration should process.
+ * Empty `keyIds` means every ACTIVE/PENDING key on the source server.
+ */
+export async function resolveMigrationTargetKeys(
+  sourceServerId: string,
+  keyIds: string[],
+): Promise<MigrationTargetKey[]> {
+  if (keyIds.length === 0) {
+    const keys = await db.accessKey.findMany({
+      where: {
+        serverId: sourceServerId,
+        status: { in: ['ACTIVE', 'PENDING'] },
+      },
+      select: { id: true, name: true },
+      orderBy: { name: 'asc' },
+    });
+    return keys.map((key) => ({ id: key.id, name: key.name }));
+  }
+
+  const found = await db.accessKey.findMany({
+    where: { id: { in: keyIds } },
+    select: { id: true, name: true },
+  });
+  const nameById = new Map(found.map((key) => [key.id, key.name]));
+
+  return keyIds.map((id) => ({
+    id,
+    name: nameById.get(id) ?? 'Unknown',
+  }));
+}
+
+/**
+ * Run a sequential per-key migration and emit progress after every key.
+ * A single key failure is recorded and the rest of the batch continues.
+ */
+export async function runSequentialKeyMigration(
+  keys: MigrationTargetKey[],
+  migrateOne: (key: MigrationTargetKey) => Promise<MigrationKeyResult>,
+  options: MigrateKeysOptions = {},
+): Promise<MigrationResult> {
+  const result: MigrationResult = {
+    migrated: 0,
+    failed: 0,
+    total: keys.length,
+    results: [],
+  };
+
+  const emitProgress = async (current: MigrationTargetKey | null, lastResult: MigrationKeyResult | null) => {
+    if (!options.onProgress) return;
+    await options.onProgress({
+      total: result.total,
+      processed: result.results.length,
+      migrated: result.migrated,
+      failed: result.failed,
+      currentKeyId: current?.id ?? null,
+      currentKeyName: current?.name ?? null,
+      lastResult,
+      results: [...result.results],
+    });
+  };
+
+  await emitProgress(null, null);
+
+  for (const key of keys) {
+    if (options.onKeyStart) {
+      await options.onKeyStart(key);
+    }
+
+    let keyResult: MigrationKeyResult;
+    try {
+      keyResult = await migrateOne(key);
+    } catch (error) {
+      keyResult = {
+        keyId: key.id,
+        keyName: key.name,
+        success: false,
+        error: error instanceof Error ? error.message : 'Migration failed',
+      };
+    }
+
+    result.results.push(keyResult);
+    if (keyResult.success) {
+      result.migrated++;
+    } else {
+      result.failed++;
+    }
+
+    await emitProgress(key, keyResult);
+  }
+
+  return result;
+}
+
+/**
  * Migrate multiple keys from one server to another.
  *
  * @param sourceServerId  - The server to move keys FROM
@@ -427,41 +542,15 @@ export async function migrateKeys(
   targetServerId: string,
   keyIds: string[],
   deleteFromSource: boolean = true,
+  options: MigrateKeysOptions = {},
 ): Promise<MigrationResult> {
-  const result: MigrationResult = {
-    migrated: 0,
-    failed: 0,
-    total: 0,
-    results: [],
-  };
+  const keys = await resolveMigrationTargetKeys(sourceServerId, keyIds);
 
-  // If no specific keys, get all eligible keys from the source server
-  let idsToMigrate = keyIds;
-
-  if (idsToMigrate.length === 0) {
-    const keys = await db.accessKey.findMany({
-      where: {
-        serverId: sourceServerId,
-        status: { in: ['ACTIVE', 'PENDING'] },
-      },
-      select: { id: true },
-    });
-    idsToMigrate = keys.map((k) => k.id);
-  }
-
-  result.total = idsToMigrate.length;
-
-  // Migrate keys sequentially to avoid overwhelming servers
-  for (const id of idsToMigrate) {
-    const keyResult = await migrateSingleKey(id, targetServerId, deleteFromSource);
-    result.results.push(keyResult);
-
-    if (keyResult.success) {
-      result.migrated++;
-    } else {
-      result.failed++;
-    }
-  }
+  const result = await runSequentialKeyMigration(
+    keys,
+    (key) => migrateSingleKey(key.id, targetServerId, deleteFromSource),
+    options,
+  );
 
   logger.info(
     `🔄 Migration complete: ${result.migrated}/${result.total} migrated, ${result.failed} failed`,

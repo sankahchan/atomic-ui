@@ -1995,6 +1995,73 @@ export const serversRouter = router({
       );
     }),
 
+  /**
+   * Start a bulk key migration in the background and return a job snapshot.
+   * The dashboard polls migrationProgress so each request stays short behind nginx.
+   */
+  startKeyMigration: adminProcedure
+    .input(
+      z.object({
+        sourceServerId: z.string(),
+        targetServerId: z.string(),
+        keyIds: z.array(z.string()),
+        deleteFromSource: z.boolean().default(true),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      assertOutageManageScope(ctx.user.adminScope);
+      if (input.sourceServerId === input.targetServerId) {
+        throw new TRPCError({
+          code: 'BAD_REQUEST',
+          message: 'Source and target servers must be different',
+        });
+      }
+
+      const { startMigrationJob } = await import('@/lib/services/server-migration-jobs');
+      try {
+        return await startMigrationJob({
+          sourceServerId: input.sourceServerId,
+          targetServerId: input.targetServerId,
+          keyIds: input.keyIds,
+          deleteFromSource: input.deleteFromSource,
+          createdByUserId: ctx.user.id,
+        });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : 'Failed to start migration';
+        throw new TRPCError({
+          code: message.includes('already running') ? 'CONFLICT' : 'BAD_REQUEST',
+          message,
+        });
+      }
+    }),
+
+  /**
+   * Poll live progress for a background key-migration job.
+   */
+  migrationProgress: adminProcedure
+    .input(z.object({ jobId: z.string().min(1) }))
+    .query(async ({ ctx, input }) => {
+      assertOutageManageScope(ctx.user.adminScope);
+      const { getMigrationJob } = await import('@/lib/services/server-migration-jobs');
+      const job = await getMigrationJob(input.jobId);
+      if (!job) {
+        throw new TRPCError({
+          code: 'NOT_FOUND',
+          message: 'Migration job not found',
+        });
+      }
+      return job;
+    }),
+
+  /**
+   * Return the currently running migration job, if any.
+   */
+  activeMigration: adminProcedure.query(async ({ ctx }) => {
+    assertOutageManageScope(ctx.user.adminScope);
+    const { getActiveMigrationJob } = await import('@/lib/services/server-migration-jobs');
+    return getActiveMigrationJob();
+  }),
+
   // ============================================
   // Export / Import
   // ============================================
