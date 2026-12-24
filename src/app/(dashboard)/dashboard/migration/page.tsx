@@ -15,7 +15,7 @@
  */
 
 import Link from 'next/link';
-import { useState, useMemo } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { trpc } from '@/lib/trpc';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
@@ -122,6 +122,56 @@ interface MigrationResultData {
   failed: number;
   total: number;
   results: MigrationKeyResult[];
+}
+
+type MigrationKeyLiveStatus = 'pending' | 'running' | 'success' | 'failed';
+
+interface MigrationProgressData {
+  jobId: string;
+  status: 'queued' | 'running' | 'completed' | 'failed';
+  sourceServerId: string;
+  targetServerId: string;
+  deleteFromSource: boolean;
+  total: number;
+  processed: number;
+  migrated: number;
+  failed: number;
+  percent: number;
+  currentKeyId: string | null;
+  currentKeyName: string | null;
+  keyIds: string[];
+  results: MigrationKeyResult[];
+  keyStatuses: Record<string, MigrationKeyLiveStatus>;
+  error: string | null;
+}
+
+const MIGRATION_JOB_STORAGE_KEY = 'atomic-ui.migrationJobId';
+
+function readStoredMigrationJobId() {
+  if (typeof window === 'undefined') return null;
+  return window.sessionStorage.getItem(MIGRATION_JOB_STORAGE_KEY);
+}
+
+function writeStoredMigrationJobId(jobId: string | null) {
+  if (typeof window === 'undefined') return;
+  if (jobId) {
+    window.sessionStorage.setItem(MIGRATION_JOB_STORAGE_KEY, jobId);
+  } else {
+    window.sessionStorage.removeItem(MIGRATION_JOB_STORAGE_KEY);
+  }
+}
+
+function liveStatusLabel(status: MigrationKeyLiveStatus, isMyanmar: boolean) {
+  if (isMyanmar) {
+    if (status === 'running') return 'ပြောင်းရွှေ့နေသည်';
+    if (status === 'success') return 'အောင်မြင်';
+    if (status === 'failed') return 'မအောင်မြင်';
+    return 'စောင့်ဆိုင်း';
+  }
+  if (status === 'running') return 'Migrating';
+  if (status === 'success') return 'Success';
+  if (status === 'failed') return 'Failed';
+  return 'Waiting';
 }
 
 function MigrationResultsDialog({
@@ -248,38 +298,46 @@ export default function MigrationPage() {
   // Results
   const [migrationResult, setMigrationResult] = useState<MigrationResultData | null>(null);
   const [showResultsDialog, setShowResultsDialog] = useState(false);
+  const [activeJobId, setActiveJobId] = useState<string | null>(null);
+  const [liveProgress, setLiveProgress] = useState<MigrationProgressData | null>(null);
+  const finishedJobIdRef = useRef<string | null>(null);
 
   // ── Queries ──
   const serversQuery = trpc.servers.list.useQuery({ includeInactive: false });
 
   const previewQuery = trpc.servers.migrationPreview.useQuery(
     { sourceServerId, targetServerId },
-    { enabled: !!sourceServerId && !!targetServerId && sourceServerId !== targetServerId },
+    {
+      enabled: !!sourceServerId && !!targetServerId && sourceServerId !== targetServerId,
+      refetchOnWindowFocus: step !== 'migrating',
+    },
   );
 
-  const migrateMutation = trpc.servers.migrateKeys.useMutation({
-    onSuccess: (data) => {
-      setMigrationResult(data);
-      setStep('done');
-      setShowResultsDialog(true);
-
-      if (data.failed === 0) {
-        toast({
-          title: isMyanmar ? 'ပြောင်းရွှေ့မှု ပြီးဆုံးပါပြီ' : 'Migration complete',
-          description: isMyanmar ? `${data.migrated} ခုကို အောင်မြင်စွာ ပြောင်းရွှေ့ပြီးပါပြီ။` : `${data.migrated} keys migrated successfully.`,
-        });
-      } else {
-        toast({
-          title: isMyanmar ? 'ပြောင်းရွှေ့မှုတွင် အမှားများ ရှိနေသည်' : 'Migration finished with errors',
-          description: isMyanmar ? `${data.migrated} ခု အောင်မြင်ပြီး ${data.failed} ခု မအောင်မြင်ပါ။` : `${data.migrated} migrated, ${data.failed} failed.`,
-          variant: 'destructive',
-        });
-      }
+  const startMigrationMutation = trpc.servers.startKeyMigration.useMutation({
+    onSuccess: (job) => {
+      setActiveJobId(job.jobId);
+      setLiveProgress(job);
+      writeStoredMigrationJobId(job.jobId);
+      setStep('migrating');
     },
     onError: (error) => {
       setStep('preview');
       toast({ title: isMyanmar ? 'ပြောင်းရွှေ့မှု မအောင်မြင်ပါ' : 'Migration failed', description: error.message, variant: 'destructive' });
     },
+  });
+
+  const progressQuery = trpc.servers.migrationProgress.useQuery(
+    { jobId: activeJobId ?? '' },
+    {
+      enabled: !!activeJobId && (step === 'migrating' || step === 'done'),
+      refetchInterval: step === 'migrating' ? 750 : false,
+      refetchIntervalInBackground: true,
+    },
+  );
+
+  const activeMigrationQuery = trpc.servers.activeMigration.useQuery(undefined, {
+    enabled: !activeJobId && step !== 'migrating',
+    refetchOnWindowFocus: false,
   });
 
   // ── Derived ──
@@ -337,8 +395,10 @@ export default function MigrationPage() {
       return;
     }
 
+    setMigrationResult(null);
+    setLiveProgress(null);
     setStep('migrating');
-    migrateMutation.mutate({
+    startMigrationMutation.mutate({
       sourceServerId,
       targetServerId,
       keyIds,
@@ -368,17 +428,118 @@ export default function MigrationPage() {
   }
 
   function handleReset() {
+    if (step === 'migrating') return;
     setStep('select');
     setSourceServerId('');
     setTargetServerId('');
     setSelectedKeyIds(new Set());
     setMigrationResult(null);
+    setLiveProgress(null);
+    setActiveJobId(null);
+    finishedJobIdRef.current = null;
+    writeStoredMigrationJobId(null);
   }
+
+  function finishMigrationJob(job: MigrationProgressData) {
+    const result: MigrationResultData = {
+      migrated: job.migrated,
+      failed: job.failed,
+      total: job.total,
+      results: job.results,
+    };
+    setLiveProgress(job);
+    setMigrationResult(result);
+    setStep('done');
+    setShowResultsDialog(true);
+    writeStoredMigrationJobId(null);
+
+    if (job.status === 'failed' && job.results.length === 0) {
+      toast({
+        title: isMyanmar ? 'ပြောင်းရွှေ့မှု မအောင်မြင်ပါ' : 'Migration failed',
+        description: job.error || (isMyanmar ? 'ပြောင်းရွှေ့မှုကို အပြီးမသတ်နိုင်ပါ။' : 'The migration job could not finish.'),
+        variant: 'destructive',
+      });
+      return;
+    }
+
+    if (job.failed === 0 && job.status === 'completed') {
+      toast({
+        title: isMyanmar ? 'ပြောင်းရွှေ့မှု ပြီးဆုံးပါပြီ' : 'Migration complete',
+        description: isMyanmar ? `${job.migrated} ခုကို အောင်မြင်စွာ ပြောင်းရွှေ့ပြီးပါပြီ။` : `${job.migrated} keys migrated successfully.`,
+      });
+      return;
+    }
+
+    toast({
+      title: isMyanmar ? 'ပြောင်းရွှေ့မှုတွင် အမှားများ ရှိနေသည်' : 'Migration finished with errors',
+      description: isMyanmar
+        ? `${job.migrated} ခု အောင်မြင်ပြီး ${job.failed} ခု မအောင်မြင်ပါ။`
+        : `${job.migrated} migrated, ${job.failed} failed.`,
+      variant: 'destructive',
+    });
+  }
+
+  useEffect(() => {
+    const storedJobId = readStoredMigrationJobId();
+    if (storedJobId && !activeJobId) {
+      setActiveJobId(storedJobId);
+      setStep('migrating');
+    }
+  }, [activeJobId]);
+
+  useEffect(() => {
+    const activeJob = activeMigrationQuery.data;
+    if (!activeJob || activeJobId) return;
+    setSourceServerId(activeJob.sourceServerId);
+    setTargetServerId(activeJob.targetServerId);
+    setDeleteFromSource(activeJob.deleteFromSource);
+    setSelectedKeyIds(new Set(activeJob.keyIds ?? []));
+    setActiveJobId(activeJob.jobId);
+    setLiveProgress(activeJob);
+    writeStoredMigrationJobId(activeJob.jobId);
+    setStep('migrating');
+  }, [activeJobId, activeMigrationQuery.data]);
+
+  useEffect(() => {
+    const job = progressQuery.data;
+    if (!job) return;
+    setLiveProgress(job);
+    if (job.sourceServerId) setSourceServerId(job.sourceServerId);
+    if (job.targetServerId) setTargetServerId(job.targetServerId);
+    if (job.keyIds?.length) {
+      setSelectedKeyIds(new Set(job.keyIds));
+    }
+    if ((job.status === 'completed' || job.status === 'failed') && finishedJobIdRef.current !== job.jobId) {
+      finishedJobIdRef.current = job.jobId;
+      finishMigrationJob(job);
+    }
+    // finishMigrationJob closes over locale/toast helpers that are stable enough for this page.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [progressQuery.data]);
+
+  useEffect(() => {
+    if (!progressQuery.error || step !== 'migrating') return;
+    setStep('preview');
+    toast({
+      title: isMyanmar ? 'ပြောင်းရွှေ့မှု မအောင်မြင်ပါ' : 'Migration failed',
+      description: progressQuery.error.message,
+      variant: 'destructive',
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [progressQuery.error, step]);
 
   // ── Progress ──
   const progressPercent =
-    step === 'migrating' ? 50 : // Indeterminate-ish while running
-    step === 'done' && migrationResult ? 100 : 0;
+    step === 'done' && migrationResult
+      ? 100
+      : liveProgress?.percent ?? (step === 'migrating' ? 0 : 0);
+  const liveResultsByKeyId = useMemo(() => {
+    const map = new Map<string, MigrationKeyResult>();
+    for (const result of liveProgress?.results ?? migrationResult?.results ?? []) {
+      map.set(result.keyId, result);
+    }
+    return map;
+  }, [liveProgress?.results, migrationResult?.results]);
 
   // ── Render ──
   return (
@@ -448,7 +609,7 @@ export default function MigrationPage() {
               </div>
 
               {step !== 'select' ? (
-                <Button variant="outline" className="h-11 w-full rounded-full" onClick={handleReset}>
+                <Button variant="outline" className="h-11 w-full rounded-full" onClick={handleReset} disabled={step === 'migrating'}>
                   <RefreshCw className="mr-2 h-4 w-4" />
                   {t('dashboard.start_over')}
                 </Button>
@@ -725,7 +886,7 @@ export default function MigrationPage() {
                 <Loader2 className="w-6 h-6 animate-spin text-primary" />
                 <span className="ml-2 text-muted-foreground">{isMyanmar ? 'သော့များ တင်နေသည်...' : 'Loading keys...'}</span>
               </div>
-            ) : previewKeys.length === 0 ? (
+            ) : previewKeys.length === 0 && step !== 'migrating' && step !== 'done' ? (
                     <div className="ops-chart-empty flex-col py-12 text-muted-foreground">
                 <Key className="w-10 h-10 mb-2 opacity-30" />
                   <p>{isMyanmar ? 'မူလဆာဗာတွင် ပြောင်းရွှေ့နိုင်သော သော့များ မရှိပါ။' : 'No eligible keys found on the source server.'}</p>
@@ -736,7 +897,8 @@ export default function MigrationPage() {
                 <div className="space-y-3 md:hidden">
                   {previewKeys.map((key) => {
                     const isSelected = selectedKeyIds.has(key.id);
-                    const keyResult = migrationResult?.results.find((r) => r.keyId === key.id);
+                    const keyResult = liveResultsByKeyId.get(key.id);
+                    const liveStatus = liveProgress?.keyStatuses[key.id];
 
                     return (
                       <div
@@ -762,6 +924,12 @@ export default function MigrationPage() {
                             disabled={step === 'migrating'}
                           />
                         </div>
+                        {step === 'migrating' && isSelected ? (
+                          <p className="text-xs text-muted-foreground">
+                            {liveStatusLabel(liveStatus ?? 'pending', isMyanmar)}
+                            {keyResult && !keyResult.success && keyResult.error ? ` · ${keyResult.error}` : ''}
+                          </p>
+                        ) : null}
 
                         <div className="grid gap-2 sm:grid-cols-2">
                           <div className="ops-mini-tile">
@@ -802,8 +970,8 @@ export default function MigrationPage() {
                     <TableBody>
                       {previewKeys.map((key) => {
                         const isSelected = selectedKeyIds.has(key.id);
-                        // Check migration result for this key
-                        const keyResult = migrationResult?.results.find((r) => r.keyId === key.id);
+                        const keyResult = liveResultsByKeyId.get(key.id);
+                        const liveStatus = liveProgress?.keyStatuses[key.id];
 
                         return (
                           <TableRow
@@ -816,7 +984,7 @@ export default function MigrationPage() {
                             )}
                             onClick={() => step !== 'migrating' && handleToggleKey(key.id)}
                           >
-                            <TableCell>
+                            <TableCell onClick={(event) => event.stopPropagation()}>
                               <Checkbox
                                 checked={isSelected}
                                 onCheckedChange={() => handleToggleKey(key.id)}
@@ -826,6 +994,7 @@ export default function MigrationPage() {
                             <TableCell className="font-medium">
                               <div className="flex items-center gap-2">
                                 {key.name}
+                                {liveStatus === 'running' && <Loader2 className="w-4 h-4 animate-spin text-primary" />}
                                 {keyResult?.success && <CheckCircle2 className="w-4 h-4 text-emerald-500" />}
                                 {keyResult && !keyResult.success && <XCircle className="w-4 h-4 text-red-500" />}
                               </div>
@@ -859,16 +1028,39 @@ export default function MigrationPage() {
 
                 {/* Progress bar during migration */}
                 {step === 'migrating' && (
-                  <div className="ops-detail-card mt-4 space-y-2">
-                    <div className="flex items-center gap-2 text-sm">
+                  <div className="ops-detail-card mt-4 space-y-3">
+                    <div className="flex items-center justify-between gap-3 text-sm">
+                      <div className="flex items-center gap-2">
                         <Loader2 className="w-4 h-4 animate-spin text-primary" />
                         <span className="text-muted-foreground">
-                        {isMyanmar
-                          ? `သော့ ${selectedKeyIds.size} ခုကို ပြောင်းရွှေ့နေပါသည်…`
-                          : `Migrating ${selectedKeyIds.size} key${selectedKeyIds.size !== 1 ? 's' : ''}...`}
-                      </span>
+                          {liveProgress?.currentKeyName
+                            ? isMyanmar
+                              ? `${liveProgress.currentKeyName} ကို ပြောင်းရွှေ့နေပါသည်…`
+                              : `Migrating ${liveProgress.currentKeyName}...`
+                            : isMyanmar
+                              ? `သော့ ${liveProgress?.total ?? selectedKeyIds.size} ခုကို ပြောင်းရွှေ့နေပါသည်…`
+                              : `Migrating ${liveProgress?.total ?? selectedKeyIds.size} key${(liveProgress?.total ?? selectedKeyIds.size) !== 1 ? 's' : ''}...`}
+                        </span>
+                      </div>
+                      <span className="font-medium tabular-nums">{progressPercent}%</span>
                     </div>
                     <Progress value={progressPercent} className="h-2" />
+                    <div className="grid grid-cols-3 gap-2 text-center text-xs">
+                      <div className="rounded-lg border border-emerald-500/20 bg-emerald-500/10 px-2 py-2">
+                        <div className="text-base font-semibold text-emerald-500">{liveProgress?.migrated ?? 0}</div>
+                        <div className="text-muted-foreground">{isMyanmar ? 'ပြောင်းရွှေ့ပြီး' : 'Migrated'}</div>
+                      </div>
+                      <div className="rounded-lg border border-red-500/20 bg-red-500/10 px-2 py-2">
+                        <div className="text-base font-semibold text-red-500">{liveProgress?.failed ?? 0}</div>
+                        <div className="text-muted-foreground">{isMyanmar ? 'မအောင်မြင်' : 'Failed'}</div>
+                      </div>
+                      <div className="rounded-lg border border-blue-500/20 bg-blue-500/10 px-2 py-2">
+                        <div className="text-base font-semibold text-blue-500">
+                          {liveProgress?.processed ?? 0}/{liveProgress?.total ?? selectedKeyIds.size}
+                        </div>
+                        <div className="text-muted-foreground">{isMyanmar ? 'ပြီးစီး' : 'Processed'}</div>
+                      </div>
+                    </div>
                   </div>
                 )}
 
